@@ -130,6 +130,10 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}", sonar)
         self.assertIn("SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}", sonar)
         self.assertIn("oauth-client-id: ${{ inputs['tailscale-client-id'] }}", sonar)
+        self.assertIn(
+            'run: python -m ci.security.sonar --prepare-scan --github-output "$GITHUB_OUTPUT"',
+            sonar,
+        )
 
         policy_checkouts = re.findall(
             r"repository: \$\{\{ job\.workflow_repository \}\}\s+ref: \$\{\{ job\.workflow_sha \}\}",

@@ -431,7 +431,7 @@ jobs:
           SONAR_ARTIFACT_REPOSITORY: ${{ github.repository }}
           SONAR_ARTIFACT_RUN_ID: ${{ github.run_id }}
           SONAR_PLAN_OUTPUT: ${{ runner.temp }}/shared-security/sonar.properties
-        run: python -m ci.security.sonar --prepare-scan
+        run: python -m ci.security.sonar --prepare-scan --github-output "$GITHUB_OUTPUT"
 
       - name: Join this consumer's Tailscale identity
         id: tailscale
