@@ -126,6 +126,26 @@ class SonarCollectorTests(unittest.TestCase):
         self.assertEqual(plan.properties["sonar.scm.revision"], pushed_sha)
         self.assertEqual(plan.properties["sonar.branch.name"], "homolog")
 
+    def test_push_to_main_uses_default_branch_without_branch_selector(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._source_tree(root)
+            plan = build_scan_plan(
+                checkout_root=root,
+                checkout_sha=SHA,
+                event_name="push",
+                event_payload={"ref": "refs/heads/main", "after": SHA},
+                host_url=HOST,
+                project_key=PROJECT,
+                source_roots=["src"],
+                test_roots=["tests"],
+                expected_repository="KlockRC/diva-homelab",
+                expected_run_id="12345",
+            )
+
+        self.assertEqual(plan.identity.branch, "main")
+        self.assertNotIn("sonar.branch.name", plan.properties)
+
     def test_checkout_sha_mismatch_is_rejected_before_scan(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

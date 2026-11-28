@@ -1,0 +1,747 @@
+name: Shared security analysis
+
+on:
+  workflow_call:
+    inputs:
+      sonar-project-key:
+        description: Consumer-specific Sonar project key; blank disables Sonar.
+        type: string
+        required: false
+        default: ""
+      source-roots:
+        description: JSON list of source directories relative to the consumer checkout.
+        type: string
+        required: false
+        default: '["ci"]'
+      test-roots:
+        description: JSON list of test directories relative to the consumer checkout.
+        type: string
+        required: false
+        default: '["tests"]'
+      coverage-artifact-id:
+        description: Optional coverage artifact ID uploaded by this workflow run.
+        type: string
+        required: false
+        default: ""
+      trivy-image-digest:
+        description: Optional immutable image reference in name@sha256:digest form.
+        type: string
+        required: false
+        default: ""
+      tailscale-client-id:
+        description: Consumer Tailscale OAuth client ID variable.
+        type: string
+        required: false
+        default: ""
+      tailscale-audience:
+        description: Consumer Tailscale OIDC audience variable.
+        type: string
+        required: false
+        default: ""
+      tailscale-tag:
+        description: Tailscale tag authorized for this consumer's Sonar endpoint.
+        type: string
+        required: false
+        default: tag:sonar-ci
+    secrets:
+      SONAR_TOKEN:
+        required: false
+      SONAR_HOST_URL:
+        required: false
+    outputs:
+      decision:
+        description: High/Critical-only security decision for the analyzed revision.
+        value: ${{ jobs.gate.outputs.decision }}
+      source_sha:
+        description: Exact consumer source revision analyzed by this workflow.
+        value: ${{ jobs.gate.outputs.source_sha }}
+      blocking_count:
+        description: Number of confirmed High/Critical findings.
+        value: ${{ jobs.gate.outputs.blocking_count }}
+
+permissions: {}
+
+concurrency:
+  group: shared-security-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  free_scans:
+    if: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out central scanner policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: policy
+          persist-credentials: false
+          submodules: false
+          lfs: false
+
+      - name: Check out pull request source as data
+        id: source_checkout
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ github.repository }}
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: false
+          lfs: false
+          allow-unsafe-pr-checkout: true
+
+      - name: Verify the selected PR revision and calculate its merge base
+        id: source
+        if: always()
+        continue-on-error: true
+        working-directory: policy
+        env:
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -uo pipefail
+          if ! git -C ../source rev-parse --git-dir >/dev/null 2>&1; then
+            echo "source_valid=false" >> "$GITHUB_OUTPUT"
+            echo "merge_base=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          actual_head=$(git -C ../source rev-parse HEAD 2>/dev/null || true)
+          if [ "$actual_head" != "$EXPECTED_HEAD_SHA" ]; then
+            echo "source_valid=false" >> "$GITHUB_OUTPUT"
+            echo "merge_base=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          merge_base=$(git -C ../source merge-base "$actual_head" "$BASE_SHA" 2>/dev/null || true)
+          echo "source_valid=true" >> "$GITHUB_OUTPUT"
+          echo "merge_base=$merge_base" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare isolated result directories
+        if: always()
+        run: mkdir -p "$RUNNER_TEMP/shared-security/results" "$RUNNER_TEMP/shared-security/scan-source"
+
+      - name: Set up Python for scanners
+        if: steps.source.outputs.source_valid == 'true'
+        continue-on-error: true
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned Semgrep CE
+        if: steps.source.outputs.source_valid == 'true'
+        continue-on-error: true
+        working-directory: policy
+        run: python -m pip install --disable-pip-version-check --no-input "semgrep==1.187.0"
+
+      - name: Install pinned Trivy
+        if: steps.source.outputs.source_valid == 'true'
+        continue-on-error: true
+        env:
+          TRIVY_VERSION: 0.76.2
+          TRIVY_SHA256: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/security-tools"
+          mkdir -p "$tools"
+          archive="$RUNNER_TEMP/trivy.tar.gz"
+          curl --fail --silent --show-error --location \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+            --output "$archive"
+          echo "$TRIVY_SHA256  $archive" | sha256sum --check --status
+          tar -xzf "$archive" -C "$tools" trivy
+          chmod 0755 "$tools/trivy"
+          echo "$tools" >> "$GITHUB_PATH"
+
+      - name: Install pinned Gitleaks
+        if: steps.source.outputs.source_valid == 'true'
+        continue-on-error: true
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/security-tools"
+          mkdir -p "$tools"
+          archive="$RUNNER_TEMP/gitleaks.tar.gz"
+          curl --fail --silent --show-error --location \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            --output "$archive"
+          echo "$GITLEAKS_SHA256  $archive" | sha256sum --check --status
+          tar -xzf "$archive" -C "$tools" gitleaks
+          chmod 0755 "$tools/gitleaks"
+          echo "$tools" >> "$GITHUB_PATH"
+
+      - name: Copy source files as inert scanner input
+        if: steps.source.outputs.source_valid == 'true'
+        working-directory: policy
+        env:
+          SOURCE_ROOT: ../source
+          SCAN_ROOT: ${{ runner.temp }}/shared-security/scan-source
+        run: |
+          python - <<'PY'
+          import os
+          import shutil
+          from pathlib import Path
+
+          source = Path(os.environ["SOURCE_ROOT"]).resolve()
+          target = Path(os.environ["SCAN_ROOT"])
+          ignored = {
+              ".gitignore", ".semgrepignore", ".trivyignore", ".trivyignore.yaml",
+              ".trivyignore.yml", ".gitleaksignore", "sonar-project.properties",
+          }
+          for current, directories, files in os.walk(source, followlinks=False):
+              current_path = Path(current)
+              directories[:] = [
+                  name for name in directories
+                  if name != ".git" and not (current_path / name).is_symlink()
+              ]
+              relative_dir = current_path.relative_to(source)
+              for filename in files:
+                  source_file = current_path / filename
+                  if filename in ignored or source_file.is_symlink() or not source_file.is_file():
+                      continue
+                  destination = target / relative_dir / filename
+                  destination.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copyfile(source_file, destination)
+          PY
+
+      - name: Run Semgrep CE
+        if: steps.source.outputs.source_valid == 'true'
+        continue-on-error: true
+        working-directory: policy
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SCAN_ROOT: ${{ runner.temp }}/shared-security/scan-source
+          RESULT_FILE: ${{ runner.temp }}/shared-security/results/semgrep.json
+        run: python -m ci.security.semgrep --sha "$HEAD_SHA" "$SCAN_ROOT" > "$RESULT_FILE"
+
+      - name: Run Trivy filesystem scanners
+        if: steps.source.outputs.source_valid == 'true'
+        continue-on-error: true
+        working-directory: policy
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SCAN_ROOT: ${{ runner.temp }}/shared-security/scan-source
+          RESULT_FILE: ${{ runner.temp }}/shared-security/results/trivy.json
+        run: python -m ci.security.trivy --sha "$HEAD_SHA" "$SCAN_ROOT" > "$RESULT_FILE"
+
+      - name: Run Gitleaks on the PR commit range
+        if: steps.source.outputs.source_valid == 'true'
+        continue-on-error: true
+        working-directory: policy
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_BASE: ${{ steps.source.outputs.merge_base }}
+          GITLEAKS_CONFIG: ${{ github.workspace }}/policy/ci/security/gitleaks.toml
+          GITLEAKS_IGNORE: ${{ github.workspace }}/policy/ci/security/gitleaksignore
+          RESULT_FILE: ${{ runner.temp }}/shared-security/results/gitleaks.json
+          REPORT_FILE: ${{ runner.temp }}/shared-security/gitleaks-raw.json
+        run: |
+          python -m ci.security.gitleaks \
+            --sha "$HEAD_SHA" \
+            --merge-base "$MERGE_BASE" \
+            --head-sha "$HEAD_SHA" \
+            --repository ../source \
+            --report "$REPORT_FILE" \
+            --config "$GITLEAKS_CONFIG" \
+            > "$RESULT_FILE"
+          rm -f "$REPORT_FILE"
+
+      - name: Run Trivy immutable image scan or record not applicable
+        if: always()
+        continue-on-error: true
+        working-directory: policy
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          IMAGE_DIGEST: ${{ inputs['trivy-image-digest'] }}
+          RESULT_FILE: ${{ runner.temp }}/shared-security/results/trivy-image.json
+        run: |
+          if [ -n "$IMAGE_DIGEST" ]; then
+            python -m ci.security.trivy --sha "$HEAD_SHA" --image-digest "$IMAGE_DIGEST" > "$RESULT_FILE"
+          else
+            HEAD_SHA="$HEAD_SHA" python - <<'PY' > "$RESULT_FILE"
+          import os
+          from ci.security.trivy import classify_image_target
+
+          print(classify_image_target(os.environ["HEAD_SHA"], build_expected=False).to_json())
+          PY
+          fi
+
+      - name: Remove any raw Gitleaks report
+        if: always()
+        run: rm -f "$RUNNER_TEMP/shared-security/gitleaks-raw.json"
+
+      - name: Complete missing scanner outputs as sanitized warnings
+        if: always()
+        working-directory: policy
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SOURCE_VALID: ${{ steps.source.outputs.source_valid }}
+          RESULT_DIRECTORY: ${{ runner.temp }}/shared-security/results
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from ci.security.result import ResultStatus, ScannerResult, parse_result_json
+          from ci.security.trivy import classify_image_target
+
+          sha = os.environ["HEAD_SHA"]
+          directory = Path(os.environ["RESULT_DIRECTORY"])
+          tools = ("semgrep", "trivy", "gitleaks")
+          for tool in tools:
+              path = directory / f"{tool}.json"
+              try:
+                  result = parse_result_json(path.read_text(encoding="utf-8"))
+                  if result.tool != tool or result.sha != sha:
+                      raise ValueError
+              except (OSError, UnicodeError, ValueError):
+                  result = ScannerResult(tool, sha, ResultStatus.ERROR, error_code="scanner_step_failed")
+              path.write_text(result.to_json() + "\n", encoding="utf-8")
+
+          image_path = directory / "trivy-image.json"
+          try:
+              result = parse_result_json(image_path.read_text(encoding="utf-8"))
+              if result.tool != "trivy-image" or result.sha != sha:
+                  raise ValueError
+          except (OSError, UnicodeError, ValueError):
+              result = ScannerResult("trivy-image", sha, ResultStatus.ERROR, error_code="scanner_step_failed")
+          image_path.write_text(result.to_json() + "\n", encoding="utf-8")
+          PY
+
+      - name: Upload normalized free scanner results
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: shared-security-free-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shared-security/results/*.json
+          if-no-files-found: error
+
+  sonar_config:
+    if: ${{ (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      configured: ${{ steps.settings.outputs.configured }}
+    steps:
+      - name: Check that consumer Sonar and Tailscale settings are present
+        id: settings
+        env:
+          SONAR_PROJECT_KEY: ${{ inputs['sonar-project-key'] }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          TAILSCALE_CLIENT_ID: ${{ inputs['tailscale-client-id'] }}
+          TAILSCALE_AUDIENCE: ${{ inputs['tailscale-audience'] }}
+          TAILSCALE_TAG: ${{ inputs['tailscale-tag'] }}
+        run: |
+          if [ -n "$SONAR_PROJECT_KEY" ] && [ -n "$SONAR_HOST_URL" ] && [ -n "$SONAR_TOKEN" ] \
+            && [ -n "$TAILSCALE_CLIENT_ID" ] && [ -n "$TAILSCALE_AUDIENCE" ] && [ -n "$TAILSCALE_TAG" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Sonar not configured::Free security scans will run without Sonar credentials or Tailscale access."
+          fi
+
+  sonar:
+    needs: sonar_config
+    if: ${{ needs.sonar_config.result == 'success' && needs.sonar_config.outputs.configured == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      quality_gate_failed: ${{ steps.collect.outputs.quality_gate_failed || steps.fallback.outputs.quality_gate_failed || 'false' }}
+    steps:
+      - name: Check out central Sonar policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: policy
+          persist-credentials: false
+          submodules: false
+          lfs: false
+
+      - name: Check out the trusted consumer revision
+        id: source_checkout
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && format('refs/pull/{0}/head', github.event.pull_request.number) || github.sha }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: false
+          lfs: false
+          allow-unsafe-pr-checkout: true
+
+      - name: Prepare isolated Sonar files
+        if: always()
+        run: mkdir -p "$RUNNER_TEMP/shared-security/coverage" "$RUNNER_TEMP/shared-security/sonar-work" "$RUNNER_TEMP/shared-security/results"
+
+      - name: Download coverage artifact from this workflow run
+        id: coverage_download
+        if: ${{ inputs['coverage-artifact-id'] != '' }}
+        continue-on-error: true
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          artifact-ids: ${{ inputs['coverage-artifact-id'] }}
+          path: ${{ runner.temp }}/shared-security/coverage
+
+      - name: Validate private HTTPS Sonar endpoint
+        id: route_check
+        continue-on-error: true
+        working-directory: policy
+        env:
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        run: |
+          python - <<'PY'
+          import os
+          from ci.security.sonar import SonarCollectorError, validate_host_url
+
+          try:
+              validate_host_url(os.environ.get("SONAR_HOST_URL", ""))
+          except SonarCollectorError as error:
+              print(f"::warning title=Sonar route configuration::{error.code}")
+              raise SystemExit(1)
+          print("Sonar endpoint is HTTPS on a Tailscale MagicDNS host.")
+          PY
+
+      - name: Prepare validated Sonar scan properties
+        id: prepare
+        if: steps.route_check.outcome == 'success'
+        continue-on-error: true
+        working-directory: policy
+        env:
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          SONAR_PROJECT_KEY: ${{ inputs['sonar-project-key'] }}
+          SONAR_SOURCE_ROOTS: ${{ inputs['source-roots'] }}
+          SONAR_TEST_ROOTS: ${{ inputs['test-roots'] }}
+          SONAR_SOURCE_DIRECTORY: ${{ github.workspace }}/source
+          SONAR_COVERAGE_DIRECTORY: ${{ steps.coverage_download.outcome == 'success' && format('{0}/shared-security/coverage', runner.temp) || '' }}
+          SONAR_ARTIFACT_REPOSITORY: ${{ github.repository }}
+          SONAR_ARTIFACT_RUN_ID: ${{ github.run_id }}
+          SONAR_PLAN_OUTPUT: ${{ runner.temp }}/shared-security/sonar.properties
+        run: python -m ci.security.sonar --prepare-scan
+
+      - name: Join this consumer's Tailscale identity
+        id: tailscale
+        if: steps.prepare.outputs.sonar_scan_ready == 'true'
+        continue-on-error: true
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
+        with:
+          oauth-client-id: ${{ inputs['tailscale-client-id'] }}
+          audience: ${{ inputs['tailscale-audience'] }}
+          tags: ${{ inputs['tailscale-tag'] }}
+          log-mode: quiet
+
+      - name: Run Sonar analysis with external trusted settings
+        id: sonar_scan
+        if: steps.prepare.outputs.sonar_scan_ready == 'true' && steps.tailscale.outcome == 'success'
+        continue-on-error: true
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16
+        with:
+          projectBaseDir: source
+          scannerVersion: 8.2.0.6438
+          args: >-
+            -Dproject.settings=${{ runner.temp }}/shared-security/sonar.properties
+            -Dsonar.working.directory=${{ runner.temp }}/shared-security/sonar-work
+        env:
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+      - name: Collect sanitized Sonar results
+        id: collect
+        if: always() && steps.prepare.outputs.sonar_scan_ready == 'true' && steps.tailscale.outcome == 'success' && steps.sonar_scan.outcome == 'success'
+        continue-on-error: true
+        working-directory: policy
+        env:
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_PROJECT_KEY: ${{ inputs['sonar-project-key'] }}
+          SONAR_SOURCE_SHA: ${{ steps.prepare.outputs.sonar_source_sha }}
+          SONAR_SCAN_TYPE: ${{ steps.prepare.outputs.sonar_scan_type }}
+          SONAR_BRANCH: ${{ steps.prepare.outputs.sonar_branch }}
+          SONAR_PULL_REQUEST: ${{ steps.prepare.outputs.sonar_pull_request }}
+          SONAR_COVERAGE_WARNINGS_JSON: ${{ steps.prepare.outputs.sonar_coverage_warnings }}
+          RESULT_FILE: ${{ runner.temp }}/shared-security/results/sonar.json
+          SUMMARY_FILE: ${{ runner.temp }}/shared-security/sonar-summary.md
+          TASK_FILE: ${{ runner.temp }}/shared-security/sonar-work/report-task.txt
+        run: |
+          set -euo pipefail
+          args=(
+            --project-key "$SONAR_PROJECT_KEY"
+            --sha "$SONAR_SOURCE_SHA"
+            --task-file "$TASK_FILE"
+            --result "$RESULT_FILE"
+            --summary "$SUMMARY_FILE"
+            --github-output "$GITHUB_OUTPUT"
+          )
+          if [ "$SONAR_SCAN_TYPE" = "pull_request" ]; then
+            args+=(--pull-request "$SONAR_PULL_REQUEST")
+          else
+            args+=(--branch "$SONAR_BRANCH")
+          fi
+          python -m ci.security.sonar "${args[@]}"
+          cat "$SUMMARY_FILE" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record Sonar setup or scanner failure as a warning result
+        id: fallback
+        if: always() && steps.collect.outcome != 'success'
+        continue-on-error: true
+        working-directory: policy
+        env:
+          SONAR_SOURCE_SHA: ${{ steps.prepare.outputs.sonar_source_sha || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && github.event.pull_request.head.sha) || github.sha }}
+          SONAR_ERROR_CODE: ${{ steps.route_check.outcome != 'success' && 'sonar_host_not_tailscale_https' || steps.prepare.outputs.sonar_scan_ready != 'true' && (steps.prepare.outputs.sonar_error_code || 'sonar_scan_configuration_invalid') || steps.tailscale.outcome != 'success' && 'sonar_tailnet_setup_failed' || steps.sonar_scan.outcome != 'success' && 'sonar_scan_failed' || 'sonar_collection_failed' }}
+          RESULT_FILE: ${{ runner.temp }}/shared-security/results/sonar.json
+          SUMMARY_FILE: ${{ runner.temp }}/shared-security/sonar-summary.md
+        run: |
+          set -euo pipefail
+          python -m ci.security.sonar \
+            --sha "$SONAR_SOURCE_SHA" \
+            --error-code "$SONAR_ERROR_CODE" \
+            --result "$RESULT_FILE" \
+            --summary "$SUMMARY_FILE" \
+            --github-output "$GITHUB_OUTPUT"
+          cat "$SUMMARY_FILE" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload sanitized Sonar result
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: shared-security-sonar-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shared-security/results/sonar.json
+          if-no-files-found: error
+
+  gate:
+    needs: [free_scans, sonar_config, sonar]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      decision: ${{ steps.final_gate.outputs.decision }}
+      source_sha: ${{ steps.context.outputs.source_sha }}
+      blocking_count: ${{ steps.final_gate.outputs.blocking_count }}
+    steps:
+      - name: Check out central reporting and gate policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: policy
+          persist-credentials: false
+          submodules: false
+          lfs: false
+
+      - name: Prepare result directories
+        run: mkdir -p "$RUNNER_TEMP/shared-security/results" "$RUNNER_TEMP/shared-security/free-download" "$RUNNER_TEMP/shared-security/sonar-download" "$RUNNER_TEMP/shared-security/report"
+
+      - name: Download normalized free scanner results
+        id: free_download
+        if: ${{ always() && (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && needs.free_scans.result != 'skipped' }}
+        continue-on-error: true
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: shared-security-free-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shared-security/free-download
+
+      - name: Download normalized Sonar result
+        id: sonar_download
+        if: ${{ always() && needs.sonar.result != 'skipped' }}
+        continue-on-error: true
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: shared-security-sonar-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shared-security/sonar-download
+
+      - name: Resolve the trusted event identity
+        id: context
+        working-directory: policy
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_PATH: ${{ github.event_path }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          CONTEXT_PATH: ${{ runner.temp }}/shared-security/context.json
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from ci.security.report import ReportContext
+          from ci.security.sonar import resolve_scan_identity
+
+          event = json.loads(Path(os.environ["EVENT_PATH"]).read_text(encoding="utf-8"))
+          identity = resolve_scan_identity(os.environ["EVENT_NAME"], event)
+          repository = os.environ["REPOSITORY"]
+          workflow_url = f"https://github.com/{repository}/actions/runs/{os.environ['RUN_ID']}"
+          if identity.pull_request is not None:
+              pull = event["pull_request"]
+              context = ReportContext(
+                  repository=repository,
+                  sha=identity.sha,
+                  workflow_url=workflow_url,
+                  pull_request=int(identity.pull_request),
+                  target_branch=identity.target_branch,
+                  base_sha=pull["base"]["sha"],
+              )
+              is_fork = pull["head"]["repo"]["full_name"].casefold() != repository.casefold()
+          else:
+              context = ReportContext(
+                  repository=repository,
+                  sha=identity.sha,
+                  workflow_url=workflow_url,
+                  branch=identity.branch,
+              )
+              is_fork = False
+          Path(os.environ["CONTEXT_PATH"]).write_text(json.dumps(context.to_dict()), encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"source_sha={identity.sha}\n")
+              output.write(f"is_pull_request={str(identity.pull_request is not None).lower()}\n")
+              output.write(f"is_fork={str(is_fork).lower()}\n")
+          PY
+
+      - name: Normalize scanner files and add safe missing-result markers
+        working-directory: policy
+        env:
+          SOURCE_SHA: ${{ steps.context.outputs.source_sha }}
+          IS_PULL_REQUEST: ${{ steps.context.outputs.is_pull_request }}
+          IS_FORK: ${{ steps.context.outputs.is_fork }}
+          SONAR_CONFIGURED: ${{ needs.sonar_config.outputs.configured }}
+          SONAR_JOB_RESULT: ${{ needs.sonar.result }}
+          RESULTS: ${{ runner.temp }}/shared-security/results
+          FREE_DOWNLOAD: ${{ runner.temp }}/shared-security/free-download
+          SONAR_DOWNLOAD: ${{ runner.temp }}/shared-security/sonar-download
+        run: |
+          python - <<'PY'
+          import os
+          import shutil
+          from pathlib import Path
+          from ci.security.result import ResultStatus, ScannerResult, parse_result_json
+          from ci.security.sonar import not_configured_collection
+
+          sha = os.environ["SOURCE_SHA"]
+          results = Path(os.environ["RESULTS"])
+          is_pr = os.environ["IS_PULL_REQUEST"] == "true"
+          if is_pr:
+              downloaded = Path(os.environ["FREE_DOWNLOAD"])
+              for tool in ("semgrep", "trivy", "trivy-image", "gitleaks"):
+                  source = downloaded / f"{tool}.json"
+                  target = results / f"{tool}.json"
+                  try:
+                      value = parse_result_json(source.read_text(encoding="utf-8"))
+                      if value.tool != tool or value.sha != sha:
+                          raise ValueError
+                  except (OSError, UnicodeError, ValueError):
+                      value = ScannerResult(tool, sha, ResultStatus.ERROR, error_code="scanner_step_failed")
+                  target.write_text(value.to_json() + "\n", encoding="utf-8")
+
+          sonar_target = results / "sonar.json"
+          if (Path(os.environ["SONAR_DOWNLOAD"]) / "sonar.json").is_file():
+              try:
+                  sonar = parse_result_json((Path(os.environ["SONAR_DOWNLOAD"]) / "sonar.json").read_text(encoding="utf-8"))
+                  if sonar.tool != "sonar" or sonar.sha != sha:
+                      raise ValueError
+              except (OSError, UnicodeError, ValueError):
+                  sonar = ScannerResult("sonar", sha, ResultStatus.ERROR, error_code="sonar_result_invalid")
+          elif os.environ["IS_FORK"] == "true":
+              sonar = ScannerResult("sonar", sha, ResultStatus.NOT_APPLICABLE, not_applicable_target="fork_pull_request_sonar_skipped")
+          elif os.environ["SONAR_CONFIGURED"] == "true":
+              sonar = ScannerResult("sonar", sha, ResultStatus.ERROR, error_code="sonar_job_failed")
+          else:
+              sonar = not_configured_collection(sha).result
+          sonar_target.write_text(sonar.to_json() + "\n", encoding="utf-8")
+          PY
+
+      - name: Build sanitized security report
+        id: report
+        if: always()
+        continue-on-error: true
+        working-directory: policy
+        env:
+          CONTEXT_PATH: ${{ runner.temp }}/shared-security/context.json
+          RESULTS: ${{ runner.temp }}/shared-security/results
+          REPORT_DIRECTORY: ${{ runner.temp }}/shared-security/report
+        run: |
+          set -euo pipefail
+          args=(
+            --context "$CONTEXT_PATH"
+            --artifact "$REPORT_DIRECTORY/report.json"
+            --summary "$REPORT_DIRECTORY/summary.md"
+          )
+          for result in "$RESULTS"/*.json; do
+            args+=(--result "$result")
+          done
+          python -m ci.security.report "${args[@]}"
+
+      - name: Upload sanitized report artifact
+        id: upload_report
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: shared-security-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/shared-security/report/report.json
+            ${{ runner.temp }}/shared-security/report/summary.md
+          if-no-files-found: error
+
+      - name: Publish final High/Critical gate decision
+        id: final_gate
+        if: always()
+        working-directory: policy
+        env:
+          SOURCE_SHA: ${{ steps.context.outputs.source_sha }}
+          IS_PULL_REQUEST: ${{ steps.context.outputs.is_pull_request }}
+          IS_FORK: ${{ steps.context.outputs.is_fork }}
+          SONAR_CONFIGURED: ${{ needs.sonar_config.outputs.configured }}
+          SONAR_JOB_RESULT: ${{ needs.sonar.result }}
+          QUALITY_GATE_FAILED: ${{ needs.sonar.outputs.quality_gate_failed }}
+          REPORT_OUTCOME: ${{ steps.report.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.upload_report.outcome }}
+          RESULTS: ${{ runner.temp }}/shared-security/results
+          REPORT_DIRECTORY: ${{ runner.temp }}/shared-security/report
+        run: |
+          set -uo pipefail
+          args=(
+            --sha "$SOURCE_SHA"
+            --sonar "$RESULTS/sonar.json"
+            --summary "$REPORT_DIRECTORY/gate.md"
+            --decision "$REPORT_DIRECTORY/decision.json"
+            --github-output "$GITHUB_OUTPUT"
+          )
+          if [ "$IS_PULL_REQUEST" = "true" ]; then
+            for tool in semgrep trivy trivy-image gitleaks; do
+              args+=(--expected-tool "$tool")
+            done
+          fi
+          if [ "$SONAR_CONFIGURED" = "true" ]; then
+            args+=(--expected-tool sonar)
+            if [ "$QUALITY_GATE_FAILED" = "true" ] || [ "$SONAR_JOB_RESULT" = "failure" ]; then
+              args+=(--quality-gate-failed)
+            fi
+          fi
+          if [ "$REPORT_OUTCOME" != "success" ] || [ "$UPLOAD_OUTCOME" != "success" ]; then
+            args+=(--report-upload-failed)
+          fi
+          python -m ci.security.gate "${args[@]}"
+          gate_status=$?
+          if [ -f "$REPORT_DIRECTORY/summary.md" ]; then
+            cat "$REPORT_DIRECTORY/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f "$REPORT_DIRECTORY/gate.md" ]; then
+            cat "$REPORT_DIRECTORY/gate.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$gate_status"

@@ -274,7 +274,11 @@ def build_scan_plan(
             }
         )
     else:
-        properties["sonar.branch.name"] = identity.branch or ""
+        # SonarQube analyzes its default branch without the branch selector.
+        # Sending the default branch as an additional branch can fail on
+        # Community Build and can create a duplicate branch on paid editions.
+        if identity.branch and identity.branch != "main":
+            properties["sonar.branch.name"] = identity.branch
     properties.update(coverage.sonar_properties())
     return SonarScanPlan(identity, properties, coverage.warnings)
 
